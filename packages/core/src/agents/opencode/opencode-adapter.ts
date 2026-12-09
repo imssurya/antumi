@@ -80,6 +80,8 @@ export const opencode: AgentAdapter = {
   mcpToolName: opencodeMcpToolName,
   catalog: opencodeCatalog,
   catalogConfigFiles: opencodeCatalogConfigFiles,
+  // Its session config carries reasoning levels for the running model only (#404).
+  partialStageCatalog: true,
   detect: detectOpenCode,
   installation: opencodeInstallation,
   // Antumi's server rides in its config, where OpenCode loads it beside the session, not before

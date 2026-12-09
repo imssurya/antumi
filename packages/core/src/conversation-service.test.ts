@@ -3892,7 +3892,7 @@ describe('ConversationService', () => {
     } finally { catalog.mockRestore() }
   })
 
-  it('re-probes OpenCode models when local config files change at runtime or after restart, while reusing unchanged caches and stages', async () => {
+  it('re-probes OpenCode models when local config files change at runtime or after restart, while reusing unchanged caches', async () => {
     const model = (id: string) => ({ id, label: id, description: null, efforts: [], isDefault: false })
     const envKeys = ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'OPENCODE_CONFIG_DIR', 'OPENCODE_CONFIG'] as const
     const savedEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]))
@@ -3929,25 +3929,27 @@ describe('ConversationService', () => {
 
     const probe = vi.spyOn(opencode, 'catalog')
     try {
-      // Write a config file older than the recorded stage: after restart the stage snapshot is reused with zero CLI probe.
+      // Write a config file older than the recorded stage: after restart the stage snapshot is still not
+      // reused, since it lists efforts only for the model it ran (#404), so the CLI is probed once.
       writeFileSync(configFile, '// initial\n{"provider":{}}')
-      const stage = recordStage(['local/old-model'])
+      const stage = recordStage(['local/stage-model'])
       const beforeStage = new Date(stage.startedAt - 10_000)
       utimesSync(configFile, beforeStage, beforeStage)
 
       service = serve()
+      probe.mockResolvedValueOnce({ models: [model('local/old-model')] })
       expect((await service.chatCatalog('opencode'))?.models.map((each) => each.id)).toEqual(['local/old-model'])
-      expect(probe).toHaveBeenCalledTimes(0)
+      expect(probe).toHaveBeenCalledTimes(1)
       // Repeated reads with unchanged config stay on the cached entry.
       expect((await service.chatCatalog('opencode'))?.models.map((each) => each.id)).toEqual(['local/old-model'])
-      expect(probe).toHaveBeenCalledTimes(0)
+      expect(probe).toHaveBeenCalledTimes(1)
 
       // Unrelated auth.json writes do not invalidate OpenCode 2's model catalog cache.
       writeFileSync(authFile, '{"openai":{"type":"oauth"}}')
       const afterAuth = new Date(stage.startedAt + 2_000)
       utimesSync(authFile, afterAuth, afterAuth)
       expect((await service.chatCatalog('opencode'))?.models.map((each) => each.id)).toEqual(['local/old-model'])
-      expect(probe).toHaveBeenCalledTimes(0)
+      expect(probe).toHaveBeenCalledTimes(1)
 
       // Editing opencode.jsonc at runtime invalidates the memory cache and re-probes; subsequent reads stay cached.
       probe.mockResolvedValueOnce({ models: [model('local/old-model'), model('local/new-model')] })
@@ -3955,25 +3957,17 @@ describe('ConversationService', () => {
       const afterStage = new Date(stage.startedAt + 5_000)
       utimesSync(configFile, afterStage, afterStage)
       expect((await service.chatCatalog('opencode'))?.models.map((each) => each.id)).toEqual(['local/old-model', 'local/new-model'])
-      expect(probe).toHaveBeenCalledTimes(1)
-      expect((await service.chatCatalog('opencode'))?.models.map((each) => each.id)).toEqual(['local/old-model', 'local/new-model'])
-      expect(probe).toHaveBeenCalledTimes(1)
-
-      // Restarting Antumi sees config mtime >= stage.startedAt, skips the stale stage snapshot and re-probes.
-      service = serve()
-      probe.mockResolvedValueOnce({ models: [model('local/old-model'), model('local/new-model')] })
+      expect(probe).toHaveBeenCalledTimes(2)
       expect((await service.chatCatalog('opencode'))?.models.map((each) => each.id)).toEqual(['local/old-model', 'local/new-model'])
       expect(probe).toHaveBeenCalledTimes(2)
 
-      // Same-millisecond mtime (mtime === stage.startedAt) also skips the stage snapshot rather than missing a fast edit.
-      const sameMs = new Date(stage.startedAt)
-      utimesSync(configFile, sameMs, sameMs)
+      // Restarting Antumi re-probes.
       service = serve()
-      probe.mockResolvedValueOnce({ models: [model('local/same-ms')] })
-      expect((await service.chatCatalog('opencode'))?.models.map((each) => each.id)).toEqual(['local/same-ms'])
+      probe.mockResolvedValueOnce({ models: [model('local/old-model'), model('local/new-model')] })
+      expect((await service.chatCatalog('opencode'))?.models.map((each) => each.id)).toEqual(['local/old-model', 'local/new-model'])
       expect(probe).toHaveBeenCalledTimes(3)
 
-      // Removing config files falls back to explicit refresh at runtime and fails quietly back to the stage snapshot after restart.
+      // Removing config files falls back to explicit refresh at runtime and still probes quietly after restart.
       rmSync(configFile)
       probe.mockResolvedValueOnce({ models: [model('local/after-refresh')] })
       expect((await service.chatCatalog('opencode', undefined, true))?.models.map((each) => each.id)).toEqual(['local/after-refresh'])
@@ -3981,8 +3975,9 @@ describe('ConversationService', () => {
 
       mkdirSync(path.join(configDir, 'opencode.json'))
       service = serve()
-      expect((await service.chatCatalog('opencode'))?.models.map((each) => each.id)).toEqual(['local/old-model'])
-      expect(probe).toHaveBeenCalledTimes(4)
+      probe.mockResolvedValueOnce({ models: [model('local/after-restart')] })
+      expect((await service.chatCatalog('opencode'))?.models.map((each) => each.id)).toEqual(['local/after-restart'])
+      expect(probe).toHaveBeenCalledTimes(5)
     } finally {
       probe.mockRestore()
       for (const key of envKeys) {
@@ -4111,9 +4106,10 @@ describe('ConversationService', () => {
       await reply('opencode-session', { sessionId: 'ses_live', configOptions: oldOptions })
       const created = await creating
 
-      // Before editing config, the running stage's remembered catalog is reused without probing.
+      // Before editing config, the running stage's catalog is not taken as the whole catalog (#404): one probe.
+      probe.mockResolvedValueOnce({ models: [model('local/old')] })
       expect((await service.chatCatalog('opencode'))?.models.map((each) => each.id)).toEqual(['local/old'])
-      expect(probe).toHaveBeenCalledTimes(0)
+      expect(probe).toHaveBeenCalledTimes(1)
 
       // Edit config after the stage started: chatCatalog re-probes and gets the new model.
       writeFileSync(configFile, '{"v":2,"models":["old","new"]}')
@@ -4121,17 +4117,80 @@ describe('ConversationService', () => {
       utimesSync(configFile, newerTime, newerTime)
       probe.mockResolvedValueOnce({ models: [model('local/old'), model('local/new')] })
       expect((await service.chatCatalog('opencode'))?.models.map((each) => each.id)).toEqual(['local/old', 'local/new'])
-      expect(probe).toHaveBeenCalledTimes(1)
+      expect(probe).toHaveBeenCalledTimes(2)
 
       // Another state update from the older running stage must not overwrite the fresher probed catalog.
       daemon.emit(sessionId, { method: 'session/update', params: { sessionId: 'ses_live', update: { sessionUpdate: 'config_option_update', configOptions: oldOptions } } })
       await new Promise((resolve) => setTimeout(resolve, 10))
       expect((await service.chatCatalog('opencode'))?.models.map((each) => each.id)).toEqual(['local/old', 'local/new'])
-      expect(probe).toHaveBeenCalledTimes(1)
+      expect(probe).toHaveBeenCalledTimes(2)
 
       // Model provider catalog stays isolated from OpenCode's native config cache.
       expect((await service.chatCatalog('opencode', savedProvider.id))?.models.map((each) => each.id)).toEqual([`antumi-${savedProvider.id}/gw-1`])
       expect((await service.chatCatalog('opencode'))?.models.map((each) => each.id)).toEqual(['local/old', 'local/new'])
+      expect(probe).toHaveBeenCalledTimes(2)
+      await service.stop(created.id)
+    } finally {
+      probe.mockRestore()
+      prepare.mockRestore()
+      ready.mockRestore()
+      for (const key of envKeys) {
+        if (savedEnv[key] === undefined) delete process.env[key]
+        else process.env[key] = savedEnv[key]
+      }
+    }
+  })
+
+  it('keeps every OpenCode model\'s efforts when a chat stage lists them only for the model it runs (#404)', async () => {
+    const catalog = { models: [
+      { id: 'local/model-a', label: 'A', description: null, efforts: ['low', 'medium', 'high'], isDefault: true },
+      { id: 'local/model-b', label: 'B', description: null, efforts: ['low', 'medium', 'high', 'xhigh'], isDefault: false }
+    ] }
+    const options = (model: string) => [
+      { id: 'mode', name: 'Session Mode', category: 'mode', currentValue: 'build', options: [{ value: 'build', name: 'Build' }] },
+      { id: 'model', name: 'Model', category: 'model', currentValue: model, options: catalog.models.map((entry) => ({ value: entry.id, name: entry.label })) },
+      { id: 'effort', name: 'Variant', category: 'thought_level', currentValue: 'low', options: (catalog.models.find((entry) => entry.id === model)?.efforts ?? []).map((value) => ({ value, name: value })) }
+    ]
+    const envKeys = ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'OPENCODE_CONFIG_DIR', 'OPENCODE_CONFIG'] as const
+    const savedEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]))
+    process.env.XDG_CONFIG_HOME = path.join(root, 'xdg-partial-config')
+    process.env.XDG_DATA_HOME = path.join(root, 'xdg-partial-data')
+    delete process.env.OPENCODE_CONFIG_DIR
+    delete process.env.OPENCODE_CONFIG
+    const recorded = store.create('opencode', root, [root], randomUUID(), {})
+    const stage = store.startStage(recorded.id, 'opencode', 'ses_hist', 0)
+    ChatLog.of(path.join(root, 'sessions'), recorded.id, stage.id).append([
+      { dir: 'out', at: 0, frame: { id: 'opencode-init', method: 'initialize' } },
+      { dir: 'in', at: 1, frame: { id: 'opencode-init', result: { protocolVersion: 1, authMethods: [{ id: 'opencode-login' }] } } },
+      { dir: 'out', at: 2, frame: { id: 'opencode-auth', method: 'authenticate' } },
+      { dir: 'in', at: 3, frame: { id: 'opencode-auth', result: {} } },
+      { dir: 'out', at: 4, frame: { id: 'opencode-session', method: 'session/new' } },
+      { dir: 'in', at: 5, frame: { id: 'opencode-session', result: { sessionId: 'ses_hist', configOptions: options('local/model-a') } } }
+    ])
+    expect(service.stageChatItems(recorded.id, stage.id).findLast((item) => item.kind === 'state')?.models[1]?.efforts).toEqual([])
+    const probe = vi.spyOn(opencode, 'catalog').mockResolvedValue(catalog)
+    if (!opencode.launch) throw new Error('missing OpenCode launch')
+    const prepare = vi.spyOn(opencode.launch, 'prepare').mockResolvedValue({})
+    const ready = vi.spyOn(opencode.launch, 'ready').mockResolvedValue()
+    try {
+      // After a restart the last stage's snapshot is not the catalog: it lists efforts for model A only.
+      service = serve()
+      expect(await service.chatCatalog('opencode')).toEqual(catalog)
+      await expect(service.validateStartOptions('opencode', { model: 'local/model-b', effort: 'xhigh' })).resolves.toBeUndefined()
+
+      // Nor is a stage started after the probe.
+      const sessionId = `pipe-${daemon.spawns.length + 1}`
+      const creating = service.create('opencode', [])
+      const reply = async (id: string, result: unknown) => {
+        await vi.waitFor(() => expect(daemon.written(sessionId)).toEqual(expect.arrayContaining([expect.objectContaining({ id })])))
+        daemon.emit(sessionId, { id, result })
+      }
+      await reply('opencode-init', { protocolVersion: 1, authMethods: [{ id: 'opencode-login' }] })
+      await reply('opencode-auth', {})
+      await reply('opencode-session', { sessionId: 'ses_live', configOptions: options('local/model-a') })
+      const created = await creating
+      expect(await service.chatCatalog('opencode')).toEqual(catalog)
+      await expect(service.validateStartOptions('opencode', { model: 'local/model-b', effort: 'xhigh' })).resolves.toBeUndefined()
       expect(probe).toHaveBeenCalledTimes(1)
       await service.stop(created.id)
     } finally {
